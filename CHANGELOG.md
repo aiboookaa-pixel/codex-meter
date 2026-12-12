@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.18 / Widget 1.9.24 — 2026-12-12
+
+- 新增额度规划、提前恢复记录、赠送到期分色和可选的点击返回桌面。
+- 分别核对额度窗口，过滤异常数据，合并后台导出，标注离线和待确认日期。
+- 保留 schema 1。升级时替换 Mac 应用及同名 Scriptable 脚本。
+- macOS 13+ universal build. Ad-hoc signed, not notarized. iOS schedules widget updates.
+
 ## Widget 1.4 — 2026-10-02
 
 - 使用官方默认 iOS 刷新调度，移除脚本额外施加的 15 分钟等待下限；不承诺更快或实时刷新。

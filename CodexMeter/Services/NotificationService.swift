@@ -6,6 +6,8 @@ final class NotificationService {
     private let cache: CacheService
     private let center: UNUserNotificationCenter
     private var pendingExpiryKeys: Set<String> = []
+    private var planningDeliveryPending = false
+    private var latestPlan: UsagePlan?
 
     init(cache: CacheService, center: UNUserNotificationCenter = .current()) {
         self.cache = cache
@@ -36,6 +38,7 @@ final class NotificationService {
 
     func evaluateResetExpiry(snapshot: UsageSnapshot, enabled: Bool, notifyExpiry: Bool) {
         guard enabled, notifyExpiry, !snapshot.isCached else { return }
+        guard snapshot.resetDetailsAreCached != true else { return }
         let credits = snapshot.sortedAvailableResetCredits.filter { $0.isExpiringSoon() }
         guard !credits.isEmpty else { return }
         Task {
@@ -54,6 +57,31 @@ final class NotificationService {
                     cache.markResetExpiryDelivered(key)
                 } catch { /* Retry on a later successful quota refresh. */ }
             }
+        }
+    }
+
+    func evaluatePlanning(snapshot: UsageSnapshot, enabled: Bool, quietAtNight: Bool) {
+        let plan = UsagePlan.make(snapshot: snapshot)
+        latestPlan = enabled ? plan : nil
+        guard enabled, !planningDeliveryPending,
+              cache.loadPlanningNotifications().shouldNotify(plan, now: .now, quietAtNight: quietAtNight) else { return }
+        planningDeliveryPending = true
+        Task {
+            defer { planningDeliveryPending = false }
+            guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true,
+                  latestPlan == plan else { return }
+            var state = cache.loadPlanningNotifications()
+            guard state.shouldNotify(plan, now: .now, quietAtNight: quietAtNight) else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Codex Meter · \(plan.title)"
+            content.body = plan.notificationText
+            content.sound = .default
+            do {
+                let key = state.key(for: plan, now: .now, calendar: .current)
+                try await center.add(UNNotificationRequest(identifier: "codex-meter.plan.\(key)", content: content, trigger: nil))
+                state.record(plan, now: .now)
+                cache.save(planningNotifications: state)
+            } catch { /* A later fresh snapshot may retry; failed delivery is not recorded. */ }
         }
     }
 }

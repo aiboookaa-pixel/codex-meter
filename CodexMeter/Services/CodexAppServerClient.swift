@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Darwin
 
 enum CodexAppServerClientError: LocalizedError {
     case executableNotFound
@@ -105,6 +106,11 @@ final class CodexAppServerClient {
         let output = Pipe()
         let error = Pipe()
         let input = Pipe()
+        // If the server closes stdin between the liveness check and a write,
+        // report EPIPE to the request instead of letting SIGPIPE kill Meter.
+        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw CodexAppServerClientError.serverUnavailable("无法配置 App Server 输入管道")
+        }
         process.executableURL = executable
         process.arguments = ["app-server", "--stdio"]
         process.standardInput = input
@@ -129,9 +135,29 @@ final class CodexAppServerClient {
         _ = try await request(method: "initialize", params: ["clientInfo": ["name": "codex-meter", "version": "1.0"], "capabilities": ["experimentalApi": false]])
     }
 
-    func readRateLimits() async throws -> AccountRateLimitsResponse {
+    func readRateLimits(includeResetDetails: Bool = true) async throws -> AccountRateLimitsResponse {
         try await connect()
-        let data = try await request(method: "account/rateLimits/read", params: nil)
+        if !includeResetDetails {
+            let data = try await request(method: "account/rateLimits/read", params: ["excludeResetCreditDetails": true])
+            return try JSONDecoder().decode(AccountRateLimitsResponse.self, from: data)
+        }
+        return try await Self.readWithResetDetails { try await self.readDetailedRateLimits() }
+    }
+
+    static func readWithResetDetails(_ read: () async throws -> AccountRateLimitsResponse) async throws -> AccountRateLimitsResponse {
+        let response = try await read()
+        // Recent servers fall back to count-only responses when their separate
+        // detail lookup fails. Retry once, without sacrificing a valid usage read.
+        if let credits = response.rateLimitResetCredits,
+           credits.availableCount > 0, credits.credits == nil {
+            if let retry = try? await read() { return retry }
+        }
+        return response
+    }
+
+    private func readDetailedRateLimits() async throws -> AccountRateLimitsResponse {
+        let data = try await request(method: "account/rateLimits/read",
+                                     params: ["excludeResetCreditDetails": false])
         return try JSONDecoder().decode(AccountRateLimitsResponse.self, from: data)
     }
 

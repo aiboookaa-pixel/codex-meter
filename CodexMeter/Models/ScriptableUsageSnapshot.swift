@@ -5,7 +5,9 @@ struct ScriptableUsageWindow: Codable, Equatable {
     let remainingPercent: Int
     let resetAt: Date?
 
-    init(_ window: UsageWindow) {
+    let syncedAt: Date?
+    init(_ window: UsageWindow, syncedAt: Date? = nil) {
+        self.syncedAt = syncedAt
         usedPercent = window.usedPercent
         remainingPercent = window.remainingPercent
         resetAt = window.resetsAt
@@ -14,13 +16,14 @@ struct ScriptableUsageWindow: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case usedPercent
         case remainingPercent
-        case resetAt
+        case syncedAt, resetAt
     }
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(usedPercent, forKey: .usedPercent)
         try container.encode(remainingPercent, forKey: .remainingPercent)
+        try container.encodeIfPresent(syncedAt, forKey: .syncedAt)
         if let resetAt {
             try container.encode(resetAt, forKey: .resetAt)
         } else {
@@ -35,13 +38,22 @@ struct ScriptableFullReset: Codable, Equatable {
     }
     let availableCount: Int?
     let credits: [Credit]?
+    var latestGrantedAt: Date? = nil
+    var isCheckingDetails: Bool? = nil
+    var detailsAreCached: Bool? = nil
+    var detailsLastSuccessfulSync: Date? = nil
 
     static func from(_ snapshot: UsageSnapshot) -> Self? {
         guard snapshot.fullResetAvailableCount != nil || snapshot.fullResetCredits != nil else { return nil }
         return Self(availableCount: snapshot.fullResetAvailableCount,
                     credits: snapshot.fullResetCredits.map { _ in
                         snapshot.sortedAvailableResetCredits.map { Credit(expiresAt: $0.expiryDate) }
-                    })
+                    }, latestGrantedAt: snapshot.fullResetCredits?
+                        .filter { $0.resetType == "codexRateLimits" && $0.grantedAt > 0 }
+                        .map(\.grantedDate).max(),
+                    isCheckingDetails: snapshot.isCheckingResetDetails,
+                    detailsAreCached: snapshot.resetDetailsAreCached,
+                    detailsLastSuccessfulSync: snapshot.resetDetailsLastSuccessfulSync)
     }
 }
 
@@ -53,15 +65,19 @@ struct ScriptableUsageSnapshot: Codable, Equatable {
     let exportedAt: Date
     let sourceStatus: String
     let fullReset: ScriptableFullReset?
+    let planning: UsagePlan?
+    let lastEarlyRecovery: EarlyRecoverySummary?
 
     init(snapshot: UsageSnapshot, sourceStatus: ConnectionStatus, exportedAt: Date = .now) {
         schemaVersion = 1
-        fiveHour = snapshot.fiveHours.map(ScriptableUsageWindow.init)
-        weekly = snapshot.weekly.map(ScriptableUsageWindow.init)
+        fiveHour = snapshot.fiveHours.map { ScriptableUsageWindow($0, syncedAt: snapshot.fiveHourSync ?? snapshot.lastSuccessfulSync) }
+        weekly = snapshot.weekly.map { ScriptableUsageWindow($0, syncedAt: snapshot.weeklySync ?? snapshot.lastSuccessfulSync) }
         sourceLastSuccessfulSync = snapshot.lastSuccessfulSync
         self.exportedAt = exportedAt
         self.sourceStatus = sourceStatus.scriptableValue
         fullReset = ScriptableFullReset.from(snapshot)
+        planning = UsagePlan.make(snapshot: snapshot, now: exportedAt, connected: sourceStatus == .connected)
+        lastEarlyRecovery = snapshot.lastEarlyRecovery
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -72,6 +88,8 @@ struct ScriptableUsageSnapshot: Codable, Equatable {
         case exportedAt
         case sourceStatus
         case fullReset
+        case planning
+        case lastEarlyRecovery
     }
 
     func encode(to encoder: Encoder) throws {
@@ -91,6 +109,8 @@ struct ScriptableUsageSnapshot: Codable, Equatable {
         try container.encode(exportedAt, forKey: .exportedAt)
         try container.encode(sourceStatus, forKey: .sourceStatus)
         try container.encode(fullReset, forKey: .fullReset)
+        try container.encodeIfPresent(planning, forKey: .planning)
+        try container.encodeIfPresent(lastEarlyRecovery, forKey: .lastEarlyRecovery)
     }
 }
 
@@ -115,13 +135,15 @@ struct ScriptableExportFingerprint: Equatable {
     let sourceStatus: String
     let sourceLastSuccessfulSync: Date
     let fullReset: ScriptableFullReset?
+    let lastEarlyRecovery: EarlyRecoverySummary?
 
     init(snapshot: UsageSnapshot, sourceStatus: ConnectionStatus) {
-        fiveHour = snapshot.fiveHours.map(ScriptableUsageWindow.init)
-        weekly = snapshot.weekly.map(ScriptableUsageWindow.init)
+        fiveHour = snapshot.fiveHours.map { ScriptableUsageWindow($0, syncedAt: snapshot.fiveHourSync ?? snapshot.lastSuccessfulSync) }
+        weekly = snapshot.weekly.map { ScriptableUsageWindow($0, syncedAt: snapshot.weeklySync ?? snapshot.lastSuccessfulSync) }
         self.sourceStatus = sourceStatus.scriptableValue
         sourceLastSuccessfulSync = snapshot.lastSuccessfulSync
         fullReset = ScriptableFullReset.from(snapshot)
+        lastEarlyRecovery = snapshot.lastEarlyRecovery
     }
 }
 

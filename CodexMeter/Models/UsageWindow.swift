@@ -41,6 +41,7 @@ struct UsageWindow: Codable, Equatable, Identifiable {
         guard let resetsAt else { return "重置时间当前不可用" }
         guard resetsAt > now else { return "等待更新" }
         let seconds = max(0, Int(resetsAt.timeIntervalSince(now)))
+        if seconds < 60 { return "\(max(1, Int(ceil(resetsAt.timeIntervalSince(now)))))秒后" }
         let days = seconds / 86_400
         let hours = (seconds % 86_400) / 3_600
         let minutes = (seconds % 3_600) / 60

@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import OSLog
 
 struct RefreshGate {
     private(set) var isRefreshing = false
@@ -23,26 +24,38 @@ final class UsageService: ObservableObject {
     @Published private(set) var codexAppURL: URL?
     @Published private(set) var connectionDetail: String?
     @Published private(set) var clientSelectionError: String?
+    @Published private(set) var earlyRecoveryRecords: [EarlyRecoveryRecord] = []
 
     private let client: CodexAppServerClient
+    private let readUsage: (Bool) async throws -> AccountRateLimitsResponse
+    private var detailsTask: Task<Void, Never>?
+    private var detailsGeneration: UInt64 = 0
     private let cache: CacheService
     private let notifications: NotificationService
     private let scriptableSync: ScriptableSyncService
+    private var expiryTimer: Timer?
     private var refreshTimer: Timer?
+    private var pendingRefresh = false
     private var refreshGate = RefreshGate()
     private var workspaceObservers: [NSObjectProtocol] = []
     private var applicationTerminationObserver: NSObjectProtocol?
+    private var earlyRecoveryTracker = EarlyRecoveryTracker()
+    private var recoveryObservationRevision: UInt64 = 0
 
     init(
         client: CodexAppServerClient = CodexAppServerClient(),
         cache: CacheService = CacheService(),
-        scriptableSync: ScriptableSyncService? = nil
+        scriptableSync: ScriptableSyncService? = nil,
+        readUsage: ((Bool) async throws -> AccountRateLimitsResponse)? = nil
     ) {
         self.client = client
+        self.readUsage = readUsage ?? { try await client.readRateLimits(includeResetDetails: $0) }
         self.cache = cache
         self.notifications = NotificationService(cache: cache)
         self.scriptableSync = scriptableSync ?? ScriptableSyncService()
         self.snapshot = cache.loadSnapshot()
+        self.earlyRecoveryRecords = cache.loadEarlyRecoveries()
+        self.snapshot?.lastEarlyRecovery = EarlyRecoverySummary.make(records: earlyRecoveryRecords)
         self.codexAppURL = Self.findCodexApp()
         if snapshot != nil { connectionStatus = .cached }
         client.onRateLimitsUpdated = { [weak self] update in
@@ -64,21 +77,48 @@ final class UsageService: ObservableObject {
     }
 
     func refresh(forceScriptableExport: Bool = false) async {
-        guard refreshGate.begin() else { return }
-        defer { refreshGate.end() }
-        connectionStatus = .refreshing
+        guard refreshGate.begin() else {
+            if forceScriptableExport { pendingRefresh = true }
+            return
+        }
+        defer {
+            refreshGate.end()
+            if pendingRefresh {
+                pendingRefresh = false
+                Task { await self.refresh(forceScriptableExport: true) }
+            }
+        }
+        detailsGeneration &+= 1
+        detailsTask?.cancel()
+        if snapshot?.isCheckingResetDetails == true { snapshot?.isCheckingResetDetails = nil }
+        if connectionStatus != .connected { connectionStatus = .refreshing }
         codexAppURL = Self.findCodexApp()
+        let trackingRevision = recoveryObservationRevision
         do {
-            let response = try await client.readRateLimits()
+            let response = try await readUsage(false)
+            guard trackingRevision == recoveryObservationRevision else { return }
             let preferred = response.rateLimitsByLimitId?["codex"] ?? response.rateLimits
             var updated = UsageSnapshot.from(rateLimitSnapshot: preferred, fullResetAvailableCount: response.rateLimitResetCredits?.availableCount)
-            updated.fullResetCredits = response.rateLimitResetCredits?.credits
+            updated.applyResetCredits(response.rateLimitResetCredits, previous: snapshot)
             guard updated.hasAnyWindow else {
+                resetRecoveryTracking()
                 connectionStatus = snapshot == nil ? .dataUnavailable : .cached
                 connectionDetail = "客户端没有返回额度窗口。稍后刷新；若持续出现，请确认客户端已登录。"
                 exportCurrentSnapshotIfAvailable()
                 return
             }
+            // An event received while this request was pending may contain newer data.
+            if trackingRevision == recoveryObservationRevision {
+                if let snapshot {
+                    earlyRecoveryTracker.resume(from: snapshot, count: updated.fullResetAvailableCount, at: updated.lastSuccessfulSync)
+                }
+                let confirmed = earlyRecoveryTracker.confirmedEvents(count: updated.fullResetAvailableCount, at: updated.lastSuccessfulSync)
+                recordEarlyRecoveries(preferred, at: updated.lastSuccessfulSync, complete: true, confirmed: confirmed)
+            }
+            if (updated.fullResetAvailableCount ?? 0) > 0, response.rateLimitResetCredits?.credits == nil {
+                updated.isCheckingResetDetails = true
+            }
+            updated.lastEarlyRecovery = EarlyRecoverySummary.make(records: earlyRecoveryRecords)
             snapshot = updated
             cache.save(snapshot: updated)
             connectionStatus = .connected
@@ -91,7 +131,15 @@ final class UsageService: ObservableObject {
             notifications.evaluateResetExpiry(snapshot: updated,
                 enabled: UserDefaults.standard.object(forKey: SettingsKeys.notificationsEnabled) as? Bool ?? true,
                 notifyExpiry: UserDefaults.standard.object(forKey: SettingsKeys.notifyResetExpiry) as? Bool ?? true)
+            notifications.evaluatePlanning(snapshot: updated,
+                enabled: (UserDefaults.standard.object(forKey: SettingsKeys.notificationsEnabled) as? Bool ?? true)
+                    && (UserDefaults.standard.object(forKey: SettingsKeys.planningNotifications) as? Bool ?? true),
+                quietAtNight: UserDefaults.standard.object(forKey: SettingsKeys.planningQuietAtNight) as? Bool ?? true)
+            scheduleExpiryCheck(updated)
+            scheduleResetDetails()
         } catch let error as CodexAppServerClientError {
+            guard trackingRevision == recoveryObservationRevision else { return }
+            resetRecoveryTracking()
             if error.shouldInvalidateConnection { client.invalidateConnection() }
             switch error {
             case .executableNotFound:
@@ -109,6 +157,8 @@ final class UsageService: ObservableObject {
             }
             exportCurrentSnapshotIfAvailable()
         } catch {
+            guard trackingRevision == recoveryObservationRevision else { return }
+            resetRecoveryTracking()
             connectionStatus = snapshot == nil ? .offline : .cached
             connectionDetail = error is DecodingError
                 ? "额度数据格式发生变化，无法解析。请更新 Meter 或重新连接。"
@@ -117,11 +167,48 @@ final class UsageService: ObservableObject {
         }
     }
 
+    private func scheduleExpiryCheck(_ snapshot: UsageSnapshot) {
+        expiryTimer?.invalidate()
+        guard refreshTimer != nil, let expiry = snapshot.sortedAvailableResetCredits
+            .compactMap(\.expiryDate).first(where: { $0 > Date.now }) else { return }
+        let timer = Timer(fire: expiry.addingTimeInterval(1), interval: 0, repeats: false) { [weak self] _ in
+            Task { @MainActor in await self?.refresh(forceScriptableExport: true) }
+        }
+        expiryTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func scheduleResetDetails() {
+        guard snapshot?.isCheckingResetDetails == true else { return }
+        let generation = detailsGeneration
+        detailsTask = Task { [weak self] in
+            guard let self else { return }
+            guard !Task.isCancelled else { return }
+            let response = try? await self.readUsage(true)
+            guard !Task.isCancelled, generation == self.detailsGeneration,
+                  var current = self.snapshot else { return }
+            // Detail reads must never overwrite newer quota windows or their timestamp.
+            current.isCheckingResetDetails = nil
+            if let summary = response?.rateLimitResetCredits {
+                let previous = current
+                current.applyResetCredits(summary, previous: previous)
+            }
+            self.scheduleExpiryCheck(current)
+            self.snapshot = current
+            self.cache.save(snapshot: current)
+            self.exportCurrentSnapshotIfAvailable()
+            self.notifications.evaluateResetExpiry(snapshot: current,
+                enabled: UserDefaults.standard.object(forKey: SettingsKeys.notificationsEnabled) as? Bool ?? true,
+                notifyExpiry: UserDefaults.standard.object(forKey: SettingsKeys.notifyResetExpiry) as? Bool ?? true)
+        }
+    }
+
     func syncToScriptable() {
         exportCurrentSnapshotIfAvailable(force: true)
     }
 
     func reconnect() async {
+        resetRecoveryTracking()
         client.invalidateConnection()
         for _ in 0..<20 where refreshGate.isRefreshing {
             try? await Task.sleep(nanoseconds: 50_000_000)
@@ -163,10 +250,20 @@ final class UsageService: ObservableObject {
     }
 
     private func applyEvent(_ update: RateLimitSnapshot) {
-        guard var snapshot else { return }
-        snapshot.mergeSparse(update)
-        snapshot.lastSuccessfulSync = .now
+        guard var snapshot, update.validWindows.contains(where: {
+            UsageWindowKind.classify(durationMinutes: $0.windowDurationMins) != .unknown
+        }) else { return }
+        let observedAt = Date.now
+        recoveryObservationRevision &+= 1
+        earlyRecoveryTracker.stageEvent(update, before: snapshot, at: observedAt)
+        recordEarlyRecoveries(update, at: observedAt, complete: false)
+        snapshot.mergeSparse(update, at: observedAt)
+        if let checked = snapshot.resetDetailsLastSuccessfulSync, observedAt.timeIntervalSince(checked) >= 1800 {
+            snapshot.resetDetailsAreCached = true
+        }
+        snapshot.lastSuccessfulSync = observedAt
         snapshot.isCached = false
+        snapshot.lastEarlyRecovery = EarlyRecoverySummary.make(records: earlyRecoveryRecords)
         self.snapshot = snapshot
         cache.save(snapshot: snapshot)
         connectionStatus = .connected
@@ -174,9 +271,24 @@ final class UsageService: ObservableObject {
         exportCurrentSnapshotIfAvailable()
     }
 
+    private func recordEarlyRecoveries(_ update: RateLimitSnapshot, at date: Date, complete: Bool, confirmed: [EarlyRecoveryRecord] = []) {
+        let records = confirmed + earlyRecoveryTracker.observe(update, at: date, complete: complete)
+        guard !records.isEmpty else { return }
+        earlyRecoveryRecords = EarlyRecoveryRecord.sanitized(records + earlyRecoveryRecords)
+        cache.save(earlyRecoveries: earlyRecoveryRecords)
+    }
+
+    private func resetRecoveryTracking() {
+        detailsGeneration &+= 1
+        detailsTask?.cancel()
+        if snapshot?.isCheckingResetDetails == true { snapshot?.isCheckingResetDetails = nil }
+        earlyRecoveryTracker.reset()
+        recoveryObservationRevision &+= 1
+    }
+
     private func exportCurrentSnapshotIfAvailable(force: Bool = false) {
         guard let snapshot else { return }
-        _ = scriptableSync.exportIfNeeded(snapshot: snapshot, sourceStatus: connectionStatus, force: force)
+        scriptableSync.scheduleExport(snapshot: snapshot, sourceStatus: connectionStatus, force: force)
     }
 
     private func observeWorkspaceRecoveryEvents() {
@@ -184,7 +296,11 @@ final class UsageService: ObservableObject {
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in await self?.refresh() }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.resetRecoveryTracking()
+                    await self.refresh(forceScriptableExport: true)
+                }
             }
             workspaceObservers.append(observer)
         }
@@ -198,6 +314,7 @@ final class UsageService: ObservableObject {
             object: nil,
             queue: .main
         ) { _ in
+            Logger(subsystem: "com.codexmeter.app", category: "Lifecycle").notice("Meter is terminating")
             client.stop()
         }
     }
@@ -207,6 +324,7 @@ final class UsageService: ObservableObject {
     }
 
     deinit {
+        expiryTimer?.invalidate()
         refreshTimer?.invalidate()
         let center = NSWorkspace.shared.notificationCenter
         workspaceObservers.forEach(center.removeObserver)
@@ -225,4 +343,6 @@ enum SettingsKeys {
     static let notify95 = "codexMeter.notify95"
     static let launchAtLogin = "codexMeter.launchAtLogin"
     static let notifyResetExpiry = "codexMeter.notifyResetExpiry"
+    static let planningNotifications = "codexMeter.planningNotifications"
+    static let planningQuietAtNight = "codexMeter.planningQuietAtNight"
 }

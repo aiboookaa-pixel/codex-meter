@@ -1,37 +1,49 @@
 import SwiftUI
+import OSLog
 
 @main
 struct CodexMeterApp: App {
     @StateObject private var usageService: UsageService
     @StateObject private var scriptableSync: ScriptableSyncService
+    @StateObject private var windows: WindowCoordinator
 
     init() {
-        let sync = ScriptableSyncService()
-        let service = UsageService(scriptableSync: sync)
+        let isTesting = NSClassFromString("XCTestCase") != nil
+            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let defaults = isTesting ? UserDefaults(suiteName: "CodexMeter.TestHost.\(UUID().uuidString)")! : .standard
+        let sync = ScriptableSyncService(defaults: defaults)
+        let service = UsageService(cache: CacheService(defaults: defaults), scriptableSync: sync)
         _scriptableSync = StateObject(wrappedValue: sync)
         _usageService = StateObject(wrappedValue: service)
-        LaunchAtLoginService.applySavedPreference()
-        service.start()
+        _windows = StateObject(wrappedValue: WindowCoordinator { page in
+            switch page {
+            case .settings: return AnyView(SettingsView(usageService: service, scriptableSync: sync))
+            case .earlyRecoveryHistory: return AnyView(EarlyRecoveryHistoryView(service: service))
+            case .resetCredits: return AnyView(ResetCreditsView(service: service))
+            }
+        })
+        if !isTesting {
+            let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+            Logger(subsystem: "com.codexmeter.app", category: "Lifecycle")
+                .notice("Meter started, version \(version, privacy: .public)")
+            LaunchAtLoginService.applySavedPreference()
+            service.start()
+        }
     }
 
     var body: some Scene {
         MenuBarExtra {
-            UsagePopoverView(service: usageService)
+            UsagePopoverView(service: usageService, windows: windows)
         } label: {
-            MenuBarLabelView(snapshot: usageService.snapshot, status: usageService.connectionStatus)
+            MenuBarLabelView(service: usageService)
         }
         .menuBarExtraStyle(.window)
 
-        Settings {
-            SettingsView(usageService: usageService, scriptableSync: scriptableSync)
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("设置…") { windows.show(.settings) }
+                    .keyboardShortcut(",")
+            }
         }
-
-        // `SettingsLink` is only available on macOS 14.  This dedicated native
-        // window gives the menu-bar button a reliable settings entry point on macOS 13.
-        Window("Codex Meter 设置", id: "settings") {
-            SettingsView(usageService: usageService, scriptableSync: scriptableSync)
-        }
-        .defaultSize(width: 460, height: 560)
-        .windowResizability(.contentSize)
     }
 }

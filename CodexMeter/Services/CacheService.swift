@@ -18,12 +18,14 @@ final class CacheService {
               let record = try? JSONDecoder().decode(CacheRecord.self, from: data) else { return nil }
         var snapshot = record.snapshot
         snapshot.isCached = true
+        snapshot.isCheckingResetDetails = nil
         return snapshot
     }
 
     func save(snapshot: UsageSnapshot) {
         var liveSnapshot = snapshot
         liveSnapshot.isCached = false
+        liveSnapshot.isCheckingResetDetails = nil
         guard let data = try? JSONEncoder().encode(CacheRecord(snapshot: liveSnapshot)) else { return }
         defaults.set(data, forKey: cacheKey)
     }
@@ -32,6 +34,30 @@ final class CacheService {
         guard let data = defaults.data(forKey: notificationKey),
               let value = try? JSONDecoder().decode(NotificationDedupeState.self, from: data) else { return NotificationDedupeState() }
         return value
+    }
+
+    func loadEarlyRecoveries() -> [EarlyRecoveryRecord] {
+        guard let data = defaults.data(forKey: "codexMeter.earlyRecoveryRecords.v1"),
+              let records = try? JSONDecoder().decode([EarlyRecoveryRecord].self, from: data) else { return [] }
+        return EarlyRecoveryRecord.sanitized(records)
+    }
+
+    func save(earlyRecoveries: [EarlyRecoveryRecord]) {
+        guard let data = try? JSONEncoder().encode(EarlyRecoveryRecord.sanitized(earlyRecoveries)) else { return }
+        defaults.set(data, forKey: "codexMeter.earlyRecoveryRecords.v1")
+    }
+
+    func loadPlanningNotifications() -> PlanningNotificationState {
+        guard let data = defaults.data(forKey: "codexMeter.planningNotifications.v1"),
+              let state = try? JSONDecoder().decode(PlanningNotificationState.self, from: data) else {
+            return PlanningNotificationState()
+        }
+        return state
+    }
+
+    func save(planningNotifications: PlanningNotificationState) {
+        guard let data = try? JSONEncoder().encode(planningNotifications) else { return }
+        defaults.set(data, forKey: "codexMeter.planningNotifications.v1")
     }
 
     func save(notificationDedupe: NotificationDedupeState) {

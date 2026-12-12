@@ -54,6 +54,7 @@ final class ScriptableSyncTests: XCTestCase {
         let data = try ScriptableJSONCoding.encoder().encode(payload)
         XCTAssertEqual(try ScriptableJSONCoding.decoder().decode(ScriptableUsageSnapshot.self, from: data), payload)
         XCTAssertEqual(payload.fullReset?.credits?.first?.expiresAt, Date(timeIntervalSince1970: 200))
+        XCTAssertEqual(payload.fullReset?.latestGrantedAt, Date(timeIntervalSince1970: 100))
         let previous = ScriptableExportFingerprint(snapshot: snapshot, sourceStatus: .connected)
         snapshot.fullResetCredits = [RateLimitResetCredit(grantedAt: 100, expiresAt: 300, status: "available", resetType: "codexRateLimits")]
         XCTAssertNotEqual(previous, ScriptableExportFingerprint(snapshot: snapshot, sourceStatus: .connected))
@@ -158,19 +159,21 @@ final class ScriptableSyncTests: XCTestCase {
         XCTAssertEqual(preserved.sourceStatus, "connected")
     }
 
-    func testServiceSkipsDisabledAndUnconfiguredExports() {
+    func testServiceSkipsDisabledAndUnconfiguredExports() async {
         let suiteName = "ScriptableSyncTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let service = ScriptableSyncService(defaults: defaults)
 
-        XCTAssertEqual(service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected), .skippedDisabled)
+        let outcome0 = await service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected)
+        XCTAssertEqual(outcome0, .skippedDisabled)
         service.setEnabled(true)
-        XCTAssertEqual(service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected), .skippedUnconfigured)
+        let outcome1 = await service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected)
+        XCTAssertEqual(outcome1, .skippedUnconfigured)
         XCTAssertEqual(service.status, .unconfigured)
     }
 
-    func testServiceRestoresBookmarkAfterRestartAndCanWriteAgain() throws {
+    func testServiceRestoresBookmarkAfterRestartAndCanWriteAgain() async throws {
         let suiteName = "ScriptableSyncTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -183,20 +186,20 @@ final class ScriptableSyncTests: XCTestCase {
         let first = ScriptableSyncService(defaults: defaults)
         try first.configureDirectory(root)
         first.setEnabled(true)
-        guard case .exported = first.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected) else {
+        guard case .exported = await first.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected) else {
             return XCTFail("Expected first export")
         }
 
         let restored = ScriptableSyncService(defaults: defaults)
         XCTAssertTrue(restored.isEnabled)
         XCTAssertEqual(restored.selectedDirectoryURL?.standardizedFileURL, root.standardizedFileURL)
-        guard case .exported = restored.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected, force: true) else {
+        guard case .exported = await restored.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected, force: true) else {
             return XCTFail("Expected export after bookmark restoration")
         }
         XCTAssertNotNil(restored.lastSuccessfulExport)
     }
 
-    func testServiceContainsExportErrorAndPreservesCoreCaller() throws {
+    func testServiceContainsExportErrorAndPreservesCoreCaller() async throws {
         let suiteName = "ScriptableSyncTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -212,7 +215,7 @@ final class ScriptableSyncTests: XCTestCase {
         try FileManager.default.removeItem(at: root)
         try Data("now a file".utf8).write(to: root)
 
-        guard case .failed = service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .offline) else {
+        guard case .failed = await service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .offline) else {
             return XCTFail("Expected contained export failure")
         }
         guard case .failed = service.status else {
@@ -221,7 +224,7 @@ final class ScriptableSyncTests: XCTestCase {
         XCTAssertNil(service.lastSuccessfulExport)
     }
 
-    func testServiceExportsSourceStatusTransitionsAndSkipsUnchangedPolls() throws {
+    func testServiceExportsSourceStatusTransitionsAndSkipsUnchangedPolls() async throws {
         let suiteName = "ScriptableSyncTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -234,20 +237,48 @@ final class ScriptableSyncTests: XCTestCase {
         let service = ScriptableSyncService(defaults: defaults)
         try service.configureDirectory(root)
         service.setEnabled(true)
-        guard case .exported = service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected) else {
+        guard case .exported = await service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected) else {
             return XCTFail("Expected connected export")
         }
-        XCTAssertEqual(service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected), .skippedUnchanged)
-        guard case .exported = service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .offline) else {
+        let outcome2 = await service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected)
+        XCTAssertEqual(outcome2, .skippedUnchanged)
+        guard case .exported = await service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .offline) else {
             return XCTFail("Expected offline transition export")
         }
-        guard case .exported = service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected) else {
+        guard case .exported = await service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected) else {
             return XCTFail("Expected recovery transition export")
         }
-        guard case .exported = service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected, force: true) else {
+        guard case .exported = await service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .connected, force: true) else {
             return XCTFail("Expected forced manual export")
         }
         service.setEnabled(false)
-        XCTAssertEqual(service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .offline), .skippedDisabled)
+        let outcome3 = await service.exportIfNeeded(snapshot: makeSnapshot(), sourceStatus: .offline)
+        XCTAssertEqual(outcome3, .skippedDisabled)
+    }
+
+    func testCoalescedExportAndCancellation() async throws {
+        let name = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let service = ScriptableSyncService(defaults: defaults)
+        try service.configureDirectory(root)
+        service.setEnabled(true)
+        var initial = makeSnapshot()
+        initial.isCheckingResetDetails = true
+        service.scheduleExport(snapshot: initial, sourceStatus: .connected)
+        service.scheduleExport(snapshot: makeSnapshot(), sourceStatus: .offline)
+        for _ in 0..<100 where service.lastSuccessfulExport == nil { try await Task.sleep(nanoseconds: 20_000_000) }
+        let file = root.appendingPathComponent("CodexMeter/usage.json")
+        let data = try Data(contentsOf: file)
+        XCTAssertEqual(try ScriptableJSONCoding.decoder().decode(ScriptableUsageSnapshot.self, from: data).sourceStatus, "offline")
+        service.scheduleExport(snapshot: makeSnapshot(), sourceStatus: .connected)
+        service.setEnabled(false)
+        try await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertEqual(try Data(contentsOf: file), data)
     }
 }

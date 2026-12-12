@@ -78,12 +78,10 @@ final class ScriptableSyncService: ObservableObject {
     }
 
     private let defaults: UserDefaults
-    private let fileManager: FileManager
     private var lastFingerprint: ScriptableExportFingerprint?
 
-    init(defaults: UserDefaults = .standard, fileManager: FileManager = .default) {
+    init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        self.fileManager = fileManager
         let restoredEnabled = defaults.bool(forKey: Keys.enabled)
         let restoredLastExport = defaults.object(forKey: Keys.lastSuccessfulExport) as? Date
         var restoredDirectory: URL?
@@ -114,7 +112,32 @@ final class ScriptableSyncService: ObservableObject {
         }
     }
 
+    private let writes = DispatchQueue(label: "com.codexmeter.scriptable.export", qos: .utility)
+    private var pending: Task<Void, Never>?
+    private var configuration = 0
+
+    private func cancelPending() {
+        configuration &+= 1
+        pending?.cancel()
+        lastFingerprint = nil
+    }
+
+    func scheduleExport(snapshot: UsageSnapshot, sourceStatus: ConnectionStatus, force: Bool = false) {
+        pending?.cancel()
+        guard isEnabled else { return }
+        pending = Task { [weak self] in
+            // Allow the detail request to finish, but never block a slow check indefinitely.
+            if !force {
+                let delay: UInt64 = snapshot.isCheckingResetDetails == true ? 5_000_000_000 : 200_000_000
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.exportIfNeeded(snapshot: snapshot, sourceStatus: sourceStatus, force: force)
+        }
+    }
+
     func setEnabled(_ enabled: Bool) {
+        cancelPending()
         isEnabled = enabled
         defaults.set(enabled, forKey: Keys.enabled)
         status = enabled ? (selectedDirectoryURL == nil ? .unconfigured : .normal) : .disabled
@@ -150,6 +173,7 @@ final class ScriptableSyncService: ObservableObject {
         let values = try url.resourceValues(forKeys: [.isDirectoryKey])
         guard values.isDirectory == true else { throw CocoaError(.fileWriteInvalidFileName) }
         try saveBookmark(for: url)
+        cancelPending()
         selectedDirectoryURL = url
         status = isEnabled ? .normal : .disabled
     }
@@ -159,7 +183,7 @@ final class ScriptableSyncService: ObservableObject {
         snapshot: UsageSnapshot,
         sourceStatus: ConnectionStatus,
         force: Bool = false
-    ) -> ScriptableExportResult {
+    ) async -> ScriptableExportResult {
         guard isEnabled else { return .skippedDisabled }
         guard let selectedDirectoryURL else {
             status = .unconfigured
@@ -172,14 +196,20 @@ final class ScriptableSyncService: ObservableObject {
         }
 
         status = .syncing
-        let didAccessSecurityScope = selectedDirectoryURL.startAccessingSecurityScopedResource()
-        defer {
-            if didAccessSecurityScope { selectedDirectoryURL.stopAccessingSecurityScopedResource() }
+        let generation = configuration
+        let payload = ScriptableUsageSnapshot(snapshot: snapshot, sourceStatus: sourceStatus)
+        let result: Result<URL, Error> = await withCheckedContinuation { continuation in
+            writes.async {
+                continuation.resume(returning: Result {
+                    let access = selectedDirectoryURL.startAccessingSecurityScopedResource()
+                    defer { if access { selectedDirectoryURL.stopAccessingSecurityScopedResource() } }
+                    return try ScriptableSnapshotWriter.write(payload, toRoot: selectedDirectoryURL)
+                })
+            }
         }
-
+        guard configuration == generation else { return .skippedUnchanged }
         do {
-            let payload = ScriptableUsageSnapshot(snapshot: snapshot, sourceStatus: sourceStatus)
-            let outputURL = try ScriptableSnapshotWriter.write(payload, toRoot: selectedDirectoryURL, fileManager: fileManager)
+            let outputURL = try result.get()
             lastFingerprint = fingerprint
             lastSuccessfulExport = payload.exportedAt
             defaults.set(payload.exportedAt, forKey: Keys.lastSuccessfulExport)
